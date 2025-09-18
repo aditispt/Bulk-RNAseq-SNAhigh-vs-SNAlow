@@ -1,0 +1,354 @@
+install.packages("tidyverse")
+install.packages("readxl")
+
+library(readxl)
+##============================================================
+# 1.   Read the raw counts from SNAhigh and SNAlow
+#=============================================================
+SNAhigh_low_counts<-read_excel("~/Desktop/Mouse/Raw_counts_SNAhigh and SNAlow.xlsx")
+#Change the 1st column names to "Gene"
+colnames(SNAhigh_low_counts)[1] <- "Gene"
+
+#========================================================================
+#2.   Bring in the raw counts file for the 3 St6Gal1 Knock-out samples
+#========================================================================
+# Read starting from row 2 to skip the column header inside the file
+KO_1 <- read.table("~/Desktop/Mouse/30-1145552547/counts/sample1_counts.txt",
+                   skip = 1, header = FALSE, stringsAsFactors = FALSE)
+
+# Assign proper column names (as per featureCounts convention)
+colnames(KO_1) <- c("GeneID", "Chr", "Start", "End", "Strand", "Length", "Count")
+
+library(dplyr)
+
+KO_1_clean <- KO_1 %>%
+  select(GeneID, Count) %>%
+  mutate(GeneID = gsub("\\..*", "", GeneID)) %>%  # remove .2, .3 etc.
+  rename(KO_1 = Count)
+
+# ---- KO_2 ----
+KO_2 <- read.table("~/Desktop/Mouse/30-1145552547/counts/sample2_counts.txt",
+                   skip = 1, header = FALSE, stringsAsFactors = FALSE)
+
+colnames(KO_2) <- c("GeneID", "Chr", "Start", "End", "Strand", "Length", "Count")
+
+KO_2_clean <- KO_2 %>%
+  select(GeneID, Count) %>%
+  mutate(GeneID = gsub("\\..*", "", GeneID)) %>%  # strip version numbers
+  rename(KO_2 = Count)
+
+# ---- KO_3 ----
+KO_3 <- read.table("~/Desktop/Mouse/30-1145552547/counts/sample3_counts.txt",
+                   skip = 1, header = FALSE, stringsAsFactors = FALSE)
+
+colnames(KO_3) <- c("GeneID", "Chr", "Start", "End", "Strand", "Length", "Count")
+
+KO_3_clean <- KO_3 %>%
+  select(GeneID, Count) %>%
+  mutate(GeneID = gsub("\\..*", "", GeneID)) %>%
+  rename(KO_3 = Count)
+
+KO_counts <- KO_1_clean %>%
+  full_join(KO_2_clean, by = "GeneID") %>%
+  full_join(KO_3_clean, by = "GeneID")
+
+##Save the counts file#######
+library(writexl)
+write_xlsx(KO_counts, path = "~/Desktop/Mouse/Cleaned_KO_counts.xlsx")
+
+##=====================================================================
+#3. Merge the KO with the SNAhigh and SNAlow counts
+#========================================================================
+#1. Strip version numbers from SNAhigh_low_counts$Gene to match KO_counts
+SNAhigh_low_counts$Gene <- gsub("\\..*", "", SNAhigh_low_counts$Gene)
+
+#2. Merge the two datasets on Gene
+library(dplyr)
+combined_counts <- full_join(SNAhigh_low_counts, KO_counts, by = c("Gene" = "GeneID"))
+
+#3. Set gene names as rownames (required for DESeq2)
+library(tibble)
+counts_matrix <- combined_counts %>%
+  column_to_rownames("Gene")
+
+#4. Save the final count matrix (optional backup)
+write.csv(counts_matrix, "~/Desktop/Mouse/Final_Combined_counts.csv")
+
+###=====================================================================
+#4. Begin Differential Gene Analysis
+#========================================================================
+# If not installed yet:
+BiocManager::install("DESeq2")
+library(DESeq2)
+
+##convert KO_s into numeric
+# Just convert the KO columns (KO_1, KO_2, KO_3)
+counts_matrix[, c("KO_1", "KO_2", "KO_3")] <- lapply(
+  counts_matrix[, c("KO_1", "KO_2", "KO_3")],
+  function(x) as.numeric(as.character(x))
+)
+
+
+sample_info <- data.frame(
+  row.names = colnames(counts_matrix),
+  condition = c(rep("SNAhigh", 3),
+                rep("SNAlow", 3),
+                rep("KO", 3))
+)
+
+#==============================================================================================
+##When you merged SNAhigh_low_counts with KO_counts using full_join(), 
+#it kept all genes from both datasets — even if a gene was present in one and missing in the other. 
+#So if a gene existed in the KO samples but not in SNAhigh/SNAlow (or vice versa), 
+#the values for the missing samples became NA.
+#==============================================================================================
+# Remove rows with any NA across samples
+counts_matrix_clean <- counts_matrix[complete.cases(counts_matrix), ]
+
+sum(is.na(counts_matrix_clean))  # Should be 0
+dim(counts_matrix_clean)         # See how many genes are left
+
+# Optional: apply low-expression filter again
+low_genes <- rowSums(counts_matrix_clean >= 10) < 2
+counts_matrix_filtered <- counts_matrix_clean[!low_genes, ]
+dim(counts_matrix_filtered)  # how many usable genes now?
+
+
+# Recreate DESeq2 object
+dds <- DESeqDataSetFromMatrix(
+  countData = round(as.matrix(counts_matrix_filtered)),
+  colData = sample_info[colnames(counts_matrix_filtered), , drop = FALSE],
+  design = ~ condition
+)
+
+dds <- DESeq(dds)
+
+res_KO_vs_SNAhigh <- results(dds, contrast = c("condition", "KO", "SNAhigh"))
+res_KO_vs_SNAlow <- results(dds, contrast = c("condition", "KO", "SNAlow"))
+
+res_KO_vs_SNAhigh_df <- as.data.frame(res_KO_vs_SNAhigh)
+write.csv(res_KO_vs_SNAhigh_df, "DEGs_KO_vs_SNAhigh.csv")
+
+res_KO_vs_SNAlow_df <- as.data.frame(res_KO_vs_SNAlow)
+write.csv(res_KO_vs_SNAlow_df, "DEGs_KO_vs_SNAlow.csv")
+
+# Number of genes tested and DE summary
+summary(res_KO_vs_SNAhigh)
+summary(res_KO_vs_SNAlow)
+
+# See top genes
+head(res_KO_vs_SNAhigh[order(res_KO_vs_SNAhigh$padj), ])
+head(res_KO_vs_SNAlow[order(res_KO_vs_SNAlow$padj), ])
+
+# Check how many genes are now significant
+sum(res_KO_vs_SNAhigh$padj < 0.05, na.rm = TRUE)
+sum(res_KO_vs_SNAlow$padj < 0.05, na.rm = TRUE)
+
+hist(res_KO_vs_SNAhigh$pvalue, breaks = 50, col = "steelblue", main = "P-value distribution: KO vs SNAhigh")
+vsd <- vst(dds)
+plotPCA(vsd, intgroup = "condition")
+#====================================================
+#5. Filter out NA and genes with  abs(log2FC) < 0.6 (Also filtering out p-val>0.05)
+#====================================================
+# KO vs SNAhigh: filter for baseMean > 0, non-NA log2FC, and abs(log2FC) > 0.6
+res_KO_vs_SNAhigh_filtered <- res_KO_vs_SNAhigh[
+  which(
+    !is.na(res_KO_vs_SNAhigh$log2FoldChange) &
+      !is.na(res_KO_vs_SNAhigh$baseMean) &
+      !is.na(res_KO_vs_SNAhigh$pvalue) &
+      res_KO_vs_SNAhigh$baseMean > 0 &
+      abs(res_KO_vs_SNAhigh$log2FoldChange) > 1 &
+      res_KO_vs_SNAhigh$pvalue < 0.05
+  ),
+]
+
+# KO vs SNAlow
+res_KO_vs_SNAlow_filtered <- res_KO_vs_SNAlow[
+  which(
+    !is.na(res_KO_vs_SNAlow$log2FoldChange) &
+      !is.na(res_KO_vs_SNAlow$baseMean) &
+      !is.na(res_KO_vs_SNAlow$pvalue) &
+      res_KO_vs_SNAlow$baseMean > 0 &
+      abs(res_KO_vs_SNAlow$log2FoldChange) > 1 &
+      res_KO_vs_SNAlow$pvalue < 0.05
+  ),
+]
+
+#====================================================
+# 6. Save to CSV
+#====================================================
+# Filter *just before writing*
+write.csv(
+  as.data.frame(res_KO_vs_SNAhigh_filtered),
+  "~/Desktop/Mouse/DEG_KO_vs_SNAhigh_logFC1_pval0.05.csv"
+)
+
+
+write.csv(as.data.frame(res_KO_vs_SNAlow_filtered),
+          "~/Desktop/Mouse/DEG_KO_vs_SNAlow_logFC1_pval0.05.csv")
+
+
+# If not already installed
+# BiocManager::install("biomaRt")
+
+library(biomaRt)
+
+# Connect to Ensembl BioMart for mouse
+ensembl <- useMart("ensembl", dataset = "mmusculus_gene_ensembl")
+
+# Map Ensembl IDs to gene symbols
+mouse_map <- getBM(
+  attributes = c("ensembl_gene_id", "mgi_symbol"),  # or "external_gene_name"
+  filters = "ensembl_gene_id",
+  values = rownames(res_KO_vs_SNAhigh_filtered),
+  mart = ensembl
+)
+
+res_annotated <- merge(
+  as.data.frame(res_KO_vs_SNAhigh_filtered),
+  mouse_map,
+  by.x = "row.names", by.y = "ensembl_gene_id"
+)
+
+# Optional: rename for clarity
+colnames(res_annotated)[1] <- "Ensembl_ID"
+
+write.csv(res_annotated, "~/Desktop/Mouse/DEG_KO_vs_SNAhigh_annotated.csv", row.names = FALSE)
+
+# Get gene symbol annotations for KO vs SNAlow
+mouse_map_sn <- getBM(
+  attributes = c("ensembl_gene_id", "mgi_symbol"),  # or use "external_gene_name"
+  filters = "ensembl_gene_id",
+  values = rownames(res_KO_vs_SNAlow_filtered),
+  mart = ensembl
+)
+
+# Merge with DESeq2 results
+res_SNAlow_annotated <- merge(
+  as.data.frame(res_KO_vs_SNAlow_filtered),
+  mouse_map_sn,
+  by.x = "row.names", by.y = "ensembl_gene_id"
+)
+
+# Clean column name
+colnames(res_SNAlow_annotated)[1] <- "Ensembl_ID"
+
+# Save to file
+write.csv(res_SNAlow_annotated, "~/Desktop/Mouse/DEG_KO_vs_SNAlow_annotated.csv", row.names = FALSE)
+
+
+#====================================================
+# 7. Re pre-processed SNAhigh and SNAlow counts files
+#====================================================
+# Load library
+library(dplyr)
+
+# Set directory
+counts_dir <- "/Users/aditi/Desktop/Mouse/SNAhigh_and_low/counts"
+
+# List only raw count files
+counts_files <- list.files(path = counts_dir, pattern = "_counts\\.txt$", full.names = TRUE)
+
+# Function to read & format a single file
+read_counts_file <- function(file) {
+  df <- read.delim(file, comment.char = "#", header = TRUE)
+  sample_name <- gsub("_counts\\.txt$", "", basename(file))
+  df_subset <- df[, c(1, 7)]  # 1 = Geneid, 7 = counts column
+  colnames(df_subset) <- c("Geneid", sample_name)
+  return(df_subset)
+}
+
+# Read and merge all
+counts_list <- lapply(counts_files, read_counts_file)
+merged_counts <- reduce(counts_list, full_join, by = "Geneid")
+
+# Set rownames and drop Geneid column
+rownames(merged_counts) <- merged_counts$Geneid
+merged_counts <- merged_counts[, -1]
+
+# View final result
+head(merged_counts)
+
+##Original Raw counts from Genewiz
+library(readxl)
+
+# File path — note the ~ won't work inside read_excel directly
+counts_path <- "~/Desktop/Mouse/Raw_counts_SNAhigh and SNAlow.xlsx"
+counts_path <- path.expand(counts_path)  # expands ~ to full path
+
+# Import Excel file
+raw_counts <- read_excel(counts_path)
+
+# View the first few rows
+head(raw_counts)
+
+# Rename gene column
+colnames(raw_counts)[1] <- "Geneid"
+
+# Set gene ID as rownames
+raw_counts_df <- as.data.frame(raw_counts)
+rownames(raw_counts_df) <- raw_counts_df$Geneid
+raw_counts_df <- raw_counts_df[, -1]
+
+# Ensure column order matches merged_counts
+raw_counts_df <- raw_counts_df[, colnames(merged_counts)]
+
+merged_counts_df <- as.data.frame(merged_counts)
+# Strip version suffixes from rownames of merged counts
+rownames(merged_counts_df) <- sub("\\.\\d+$", "", rownames(merged_counts_df))
+
+
+common_genes <- intersect(rownames(merged_counts_df), rownames(raw_counts_df))
+length(common_genes)  # should be close to total gene count
+
+# Align the two matrices
+merged_aligned <- merged_counts_df[common_genes, ]
+raw_aligned <- raw_counts_df[common_genes, ]
+
+count_diff <- merged_aligned - raw_aligned
+summary(as.vector(count_diff))
+sum(count_diff != 0)
+
+##Visualize the correlation 
+plot(raw_aligned[,1], merged_aligned[,1],
+     xlab = "Original Raw Counts",
+     ylab = "New FeatureCounts Counts",
+     main = colnames(raw_aligned)[1],
+     pch = 20, col = "#33669988")
+abline(0, 1, col = "red")
+# Combine both matrices side-by-side for correlation
+combined <- cbind(raw_aligned, merged_aligned)
+
+# Rename columns to clarify which is which
+colnames(combined) <- c(
+  paste0(colnames(raw_aligned), "_raw"),
+  paste0(colnames(merged_aligned), "_new")
+)
+
+# Compute correlation matrix
+cor_matrix <- cor(combined, method = "pearson")
+
+install.packages("pheatmap")
+# View as a heatmap-style correlation matrix
+library(pheatmap)
+pheatmap(cor_matrix, main = "Sample-to-Sample Correlation (Raw vs New)")
+
+# log2 transform and plot PCA
+library(DESeq2)
+
+# Create design info
+sample_info <- data.frame(
+  row.names = colnames(merged_counts),
+  condition = c(rep("SNAhigh", 3), rep("SNAlow", 3))
+)
+
+# Create DESeq2 object
+dds <- DESeqDataSetFromMatrix(countData = round(merged_counts),
+                              colData = sample_info,
+                              design = ~ condition)
+
+# Run DESeq2 with variance-stabilizing transformation
+vsd <- vst(dds, blind = TRUE)
+
+# Plot PCA
+plotPCA(vsd, intgroup = "condition")
