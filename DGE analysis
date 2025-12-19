@@ -3,7 +3,7 @@ install.packages("readxl")
 
 library(readxl)
 ##============================================================
-# 1.   Read the raw counts from SNAhigh and SNAlow
+# 1. Read the raw counts from SNAhigh and SNAlow
 #=============================================================
 SNAhigh_low_counts<-read_excel("~/Desktop/Mouse/Raw_counts_SNAhigh and SNAlow.xlsx")
 #Change the 1st column names to "Gene"
